@@ -33,6 +33,7 @@ IFACE=""                 # --iface: 覆盖自动检测
 FORCE_KERNEL=0           # --force-kernel: 跳过内核版本硬门 (仅供测试)
 WITH_LEGACY_AUTOTUNE=0   # --with-legacy-autotune: 装回老的 shell 自调优
 ASSUME_YES=0             # --full / -f: 不问直接装
+LLVM_FLAGS=""            # 内核由 clang 编译时置为 LLVM=1 (见 detect_kernel_cc_flags)
 
 # ================= 颜色与日志 =================
 # 注意: 这里**只有一份** UI 函数。之前 print_box_* 在 install.sh 和它生成的管理
@@ -164,6 +165,38 @@ check_modules_loaded() {
     fi
     read -r -p "仍要继续? [y/N]: " ans
     [[ "$ans" =~ ^[Yy]$ ]] || { log_info "已中止"; exit 0; }
+}
+
+# 内核若是 clang 编的 (CONFIG_CC_IS_CLANG=y), kbuild 会无条件往 cflags 里塞 clang
+# 专有选项 (-mretpoline-external-thunk / -mstack-alignment=N, 见 arch/x86/Makefile
+# 里 `ifdef CONFIG_CC_IS_CLANG` 的分支)。gcc 不认识这些选项, 于是用 gcc 编模块会
+# 直接报 "unrecognized command-line option" —— 报错点在编译器上, 完全看不出真正
+# 原因是内核的工具链。XanMod 官方 deb 就是 clang 编的, 所以这一步必然而非可选。
+detect_kernel_cc_flags() {
+    local cfg="" c t miss=""
+    for c in "/lib/modules/$(uname -r)/build/.config" "/boot/config-$(uname -r)"; do
+        [[ -r "$c" ]] && { cfg="$c"; break; }
+    done
+    LLVM_FLAGS=""
+    [[ -n "$cfg" ]] || return 0
+    grep -q '^CONFIG_CC_IS_CLANG=y' "$cfg" || return 0
+
+    for t in clang ld.lld llvm-ar; do
+        command -v "$t" >/dev/null 2>&1 || miss="$miss $t"
+    done
+    if [[ -n "$miss" ]]; then
+        log_info "内核由 clang 编译, 安装 LLVM 工具链 (缺:$miss)..."
+        if   command -v apt-get >/dev/null 2>&1; then DEBIAN_FRONTEND=noninteractive apt-get install -y clang lld llvm >/dev/null 2>&1 || true
+        elif command -v dnf     >/dev/null 2>&1; then dnf install -y clang lld llvm >/dev/null 2>&1 || true
+        elif command -v yum     >/dev/null 2>&1; then yum install -y clang lld llvm >/dev/null 2>&1 || true
+        fi
+    fi
+    if ! command -v clang >/dev/null 2>&1; then
+        log_error "内核由 clang 编译, 但 clang 装不上: 手动 apt install clang lld llvm 后重试"
+        exit 1
+    fi
+    LLVM_FLAGS="LLVM=1"
+    log_info "内核由 clang 编译, 模块构建使用 LLVM=1"
 }
 
 install_dependencies() {
@@ -298,8 +331,8 @@ build_and_install_modules() {
     fi
 
     log_info "编译内核模块..."
-    make -C "$INSTALL_DIR" clean >/dev/null 2>&1 || true
-    if ! make -C "$INSTALL_DIR"; then
+    make -C "$INSTALL_DIR" clean $LLVM_FLAGS >/dev/null 2>&1 || true
+    if ! make -C "$INSTALL_DIR" $LLVM_FLAGS; then
         log_error "编译失败 (内核 $(uname -r); 本模块在 6.18.x 上验证)"; exit 1
     fi
     [[ -f "$INSTALL_DIR/lotspeed.ko" ]] || { log_error "lotspeed.ko 未生成"; exit 1; }
@@ -669,6 +702,7 @@ main() {
     fi
 
     install_dependencies
+    detect_kernel_cc_flags
     download_source
     build_and_install_modules
 
