@@ -219,9 +219,9 @@ ccflags-y := -std=gnu99 -DCONFIG_NET_SCH_DEFAULT
 
 .PHONY: all clean
 all:
-	$(MAKE) -C $(KERNEL_DIR) M=$(PWD) modules
+	$(MAKE) -C $(KERNEL_DIR) M=$(CURDIR) modules
 clean:
-	$(MAKE) -C $(KERNEL_DIR) M=$(PWD) clean
+	$(MAKE) -C $(KERNEL_DIR) M=$(CURDIR) clean
 MAKEFILE
     log_success "源码就绪: $INSTALL_DIR"
 }

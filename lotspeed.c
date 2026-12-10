@@ -36,6 +36,19 @@
 #define LS_VERSION              2
 #define LS_VERSION_STR          "2.2.0"
 
+/* TCP_ECN_OK 在 6.15 的 AccECN 重构中被移除。旧语义 = "ECN 已启用"（任一模式）。
+ * 新内核用 TCP_ECN_MODE_ANY(RFC3168|ACCECN) 才能等价表达，
+ * 只用 TCP_ECN_MODE_RFC3168 会把 AccECN 连接误判为未开 ECN。 */
+#if defined(TCP_ECN_OK)
+#define LS_TCP_ECN_OK           TCP_ECN_OK
+#elif defined(TCP_ECN_MODE_ANY)
+#define LS_TCP_ECN_OK           TCP_ECN_MODE_ANY
+#elif defined(TCP_ECN_MODE_RFC3168)
+#define LS_TCP_ECN_OK           TCP_ECN_MODE_RFC3168
+#else
+#define LS_TCP_ECN_OK           BIT(0)
+#endif
+
 #define BW_SCALE                24
 #define BW_UNIT                 (1 << BW_SCALE)
 #define LS_SCALE                8
@@ -857,7 +870,7 @@ static inline u32 ls_get_max_cwnd(void)
 static inline bool ls_can_use_ecn(const struct sock *sk)
 {
 	return READ_ONCE(ls_params.ecn_enable) &&
-	       (tcp_sk(sk)->ecn_flags & TCP_ECN_OK);
+	       (tcp_sk(sk)->ecn_flags & LS_TCP_ECN_OK);
 }
 
 /* ============== 带宽估计 ============== */
@@ -1548,8 +1561,7 @@ static void ls_update_brave_mode(struct sock *sk, u32 rtt_us)
 	if (!READ_ONCE(ls_params.brave_enable) || ls->min_rtt_us == 0)
 		return;
 
-	ls->brave_active = time_before((unsigned long)tcp_jiffies32,
-	                               (unsigned long)ls->brave_freeze_until);
+	ls->brave_active = before(tcp_jiffies32, ls->brave_freeze_until);
 
 	rtt_thresh = ls->min_rtt_us +
 	             (ls->min_rtt_us * READ_ONCE(ls_params.brave_rtt_pct)) / 100;
@@ -2317,12 +2329,12 @@ static void ls_main(struct sock *sk, const struct rate_sample *rs)
 
 	/* hist v2: 长连接 (代理隧道) 周期性回写带宽样本。
 	 * 旧版仅在 ls_release 回写,长连接永不贡献样本 → 缓存恒冷。
-	 * 闸门为单次 time_after: 每 10s 最多触发一次;未到期时零额外开销。
+	 * 闸门为单次 after(): 每 10s 最多触发一次;未到期时零额外开销。
 	 * ls_hist_update 内部在 hist_enable=0 时于加锁前 return,不会取锁;
 	 * 同时要求 full_bw_reached && cwnd>=32 (沿用),短/未探测连接不写。
 	 * 到期即推进时间戳 (无论是否真正写入),避免禁用时每个 ACK 重入。 */
-	if (time_after(tcp_jiffies32,
-	               ls->hist_update_stamp + LS_HIST_UPDATE_INTERVAL_SEC * HZ)) {
+	if (after(tcp_jiffies32,
+	          ls->hist_update_stamp + LS_HIST_UPDATE_INTERVAL_SEC * HZ)) {
 		ls->hist_update_stamp = tcp_jiffies32;
 		ls_hist_update(sk);
 	}
@@ -2480,7 +2492,6 @@ static void ls_release(struct sock *sk)
 
 static u32 ls_ssthresh(struct sock *sk)
 {
-	struct lotspeed *ls = inet_csk_ca(sk);
 	ls_save_cwnd(sk);
 	return tcp_sk(sk)->snd_ssthresh;
 }
