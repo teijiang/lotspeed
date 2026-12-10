@@ -6,7 +6,7 @@
 
 
 <div align=center>
-    <img src="https://github.com/uk0/lotspeed/blob/adaptive-accel/logo.png" width="400" height="400" />
+    <img src="https://github.com/teijiang/lotspeed/blob/adaptive-accel/logo.png" width="400" height="400" />
 </div>
 
 
@@ -25,7 +25,7 @@
 > 这一节只讲最短路径。
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/uk0/lotspeed/refs/heads/adaptive-accel/install.sh | sudo bash
+curl -fsSL https://raw.githubusercontent.com/teijiang/lotspeed/refs/heads/adaptive-accel/install.sh | sudo bash
 ```
 
 脚本只做引导:依赖检查 → 取源码 → 编译 → 安装 → sysctl → systemd。日常运维全部交给
@@ -138,7 +138,7 @@ panic 不行。卸不掉时脚本会打印真实 refcount 和内核原话,并给
 
 # 下载代码/编译
 
-git clone -b adaptive-accel https://github.com/uk0/lotspeed.git
+git clone -b adaptive-accel https://github.com/teijiang/lotspeed.git
 
 cd lotspeed && make
 
@@ -304,7 +304,7 @@ lotspeedctl set loss_thresh 20        # 例: ambient 实测 18-20% 的洲际链�
 
 
 <div align=center>
-    <img src="https://github.com/uk0/lotspeed/blob/adaptive-accel/zeta-tcp.png" width="1024" height="768" />
+    <img src="https://github.com/teijiang/lotspeed/blob/adaptive-accel/zeta-tcp.png" width="1024" height="768" />
 </div>
 
 
@@ -401,7 +401,7 @@ P8 bulk 满载同时以 0.2s 间隔 ping ×248 模拟交互小包 (<128B → Exp
 PAC (Proactive ACK Control) for TCP Incast Congestion
 ==========================================
 
-* https://github.com/uk0/TCP-Incast/tree/zeta-tcp 
+* https://github.com/teijiang/TCP-Incast/tree/zeta-tcp 
 
 
 
