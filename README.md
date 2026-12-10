@@ -2,7 +2,7 @@
 
 > CC 抗丢包 + NeoQ 行为化调度 + lotspeedctl 学习闭环 + hist 短流加速。全部特性在真实洲际链路上 A/B 验证（见 [CHANGELOG](CHANGELOG.md) 与下方测试报告）。
 
-* 前置条件 `kernel 6.18.2-bbrv3 or later`
+* 前置条件 `kernel 6.18.2-bbrv3 --6.18.67-bbrv3`
 
 
 <div align=center>
@@ -14,7 +14,7 @@
 ### supported kernel
 
 * kernel_version:
-    - "6.18.2-bbrv3-patch" # LTS
+    - "6.18.67-bbrv3-patch" # test
 
 
 
