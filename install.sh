@@ -168,12 +168,74 @@ check_modules_loaded() {
 }
 
 # 内核若是 clang 编的 (CONFIG_CC_IS_CLANG=y), kbuild 会无条件往 cflags 里塞 clang
-# 专有选项 (-mretpoline-external-thunk / -mstack-alignment=N, 见 arch/x86/Makefile
-# 里 `ifdef CONFIG_CC_IS_CLANG` 的分支)。gcc 不认识这些选项, 于是用 gcc 编模块会
-# 直接报 "unrecognized command-line option" —— 报错点在编译器上, 完全看不出真正
-# 原因是内核的工具链。XanMod 官方 deb 就是 clang 编的, 所以这一步必然而非可选。
+# 专有选项 (-mretpoline-external-thunk / -mstack-alignment=N / -mfunction-return=...
+# 见 arch/x86/Makefile 的 `ifdef CONFIG_CC_IS_CLANG` 分支)。所以模块必须用
+# **同一代**的 clang 编, 不只是"换成 clang"就行:
+#   - 用 gcc 编: unrecognized command-line option '-mretpoline-external-thunk'
+#   - 用老 clang 编: unknown argument '-mstack-protector-guard-symbol=...'
+#                    ('-ftrivial-auto-var-init=zero' hasn't been enabled)
+# Debian 12 的 clang 是 14, 而 XanMod 用的是 19, 这就是典型场景。
+
+# 从内核自身记录中提取构建它的 clang 主版本号; 拿不到则输出空。
+# include/generated/compile.h 里的 LINUX_COMPILER 是权威来源 (跟目标内核绑定,
+# 而不是当前运行的内核); /proc/version 兜底。
+kernel_clang_major() {
+    local f v
+    for f in \
+        "/lib/modules/$(uname -r)/build/include/generated/compile.h" \
+        "/usr/src/linux-headers-$(uname -r)/include/generated/compile.h" \
+        "/proc/version"
+    do
+        [[ -r "$f" ]] || continue
+        v=$(sed -n 's/[^0-9]*clang version \([0-9][0-9]*\).*/\1/p' "$f" | head -n1)
+        [[ -n "$v" ]] && { printf '%s' "$v"; return 0; }
+    done
+}
+
+# 某个 clang 的主版本号 (X.Y.Z -> X); 不可用则输出空。
+clang_major_of() {
+    local b="$1"
+    command -v "$b" >/dev/null 2>&1 || return 0
+    "$b" --version 2>/dev/null \
+        | sed -n 's/[^0-9]*clang version \([0-9][0-9]*\).*/\1/p' | head -n1
+}
+
+# 从 apt.llvm.org 装指定主版本的 LLVM 工具链。
+# Debian 12 官方仓库只有 clang 14/15/16, 而 XanMod 内核用 19 —— 这种代差只能走
+# 官方 LLVM 源。仍在官方 apt 基础设施上, 不是野包。
+install_llvm_version() {
+    local n="$1" codename="" key=/etc/apt/keyrings/llvm.gpg
+    [[ -n "$n" ]] || return 1
+    if ! command -v apt-get >/dev/null 2>&1; then
+        log_warn "非 apt 系统, 请手动安装 clang-$n"
+        return 1
+    fi
+    codename=$(sed -n 's/^VERSION_CODENAME=//p' /etc/os-release 2>/dev/null | tr -d '\"')
+    [[ -n "$codename" ]] || { log_warn "识别不出发行版代号, 跳过 apt.llvm.org"; return 1; }
+
+    # 先试发行版自带包 (bookworm 有 clang-16 等), 有时够用
+    DEBIAN_FRONTEND=noninteractive apt-get install -y \
+        "clang-$n" "lld-$n" "llvm-$n" >/dev/null 2>&1 || true
+    command -v "clang-$n" >/dev/null 2>&1 && return 0
+
+    log_info "从 apt.llvm.org 添加 clang-$n 源..."
+    mkdir -p /etc/apt/keyrings
+    if [[ ! -s "$key" ]]; then
+        curl -fsSL https://apt.llvm.org/llvm-snapshot.gpg.key \
+            | gpg --dearmor -o "$key" >/dev/null 2>&1 \
+            || { log_warn "下载 LLVM 签名密钥失败"; return 1; }
+        chmod 0644 "$key"
+    fi
+    echo "deb [signed-by=$key] http://apt.llvm.org/$codename/ llvm-toolchain-$codename-$n main" \
+        > "/etc/apt/sources.list.d/llvm-$n.list"
+    apt-get update >/dev/null 2>&1 || true
+    DEBIAN_FRONTEND=noninteractive apt-get install -y \
+        "clang-$n" "lld-$n" "llvm-$n" >/dev/null 2>&1 || true
+    command -v "clang-$n" >/dev/null 2>&1
+}
+
 detect_kernel_cc_flags() {
-    local cfg="" c t miss=""
+    local cfg="" c want have use=""
     for c in "/lib/modules/$(uname -r)/build/.config" "/boot/config-$(uname -r)"; do
         [[ -r "$c" ]] && { cfg="$c"; break; }
     done
@@ -181,22 +243,39 @@ detect_kernel_cc_flags() {
     [[ -n "$cfg" ]] || return 0
     grep -q '^CONFIG_CC_IS_CLANG=y' "$cfg" || return 0
 
-    for t in clang ld.lld llvm-ar; do
-        command -v "$t" >/dev/null 2>&1 || miss="$miss $t"
-    done
-    if [[ -n "$miss" ]]; then
-        log_info "内核由 clang 编译, 安装 LLVM 工具链 (缺:$miss)..."
-        if   command -v apt-get >/dev/null 2>&1; then DEBIAN_FRONTEND=noninteractive apt-get install -y clang lld llvm >/dev/null 2>&1 || true
-        elif command -v dnf     >/dev/null 2>&1; then dnf install -y clang lld llvm >/dev/null 2>&1 || true
-        elif command -v yum     >/dev/null 2>&1; then yum install -y clang lld llvm >/dev/null 2>&1 || true
+    want=$(kernel_clang_major)
+
+    if [[ -n "$want" ]]; then
+        # 1) 已经有匹配主版本的 clang-N
+        if command -v "clang-$want" >/dev/null 2>&1; then
+            use="-$want"
+        else
+            # 2) 无后缀的 clang 版本够新也能用 (kbuild 只要求选项被支持)
+            have=$(clang_major_of clang)
+            if [[ -n "$have" ]] && (( have >= want )); then
+                use="=1"
+            else
+                # 3) 装匹配版本。太旧的 clang 装不出正确的代码, 不能将就。
+                log_info "内核由 clang $want 编译, 当前 clang 版本 ${have:-缺失}"
+                if install_llvm_version "$want"; then
+                    use="-$want"
+                fi
+            fi
         fi
+    else
+        # 拿不到内核记录的版本, 退化: 用现有 clang, 不行再报错
+        have=$(clang_major_of clang)
+        [[ -n "$have" ]] && use="=1"
     fi
-    if ! command -v clang >/dev/null 2>&1; then
-        log_error "内核由 clang 编译, 但 clang 装不上: 手动 apt install clang lld llvm 后重试"
+
+    if [[ -z "$use" ]]; then
+        log_error "内核由 clang 编译, 但没有可用的 clang${want:+ $want}。" \
+                  "请手动安装: apt install clang-${want:-<版本>} lld-${want:-<版本>} llvm-${want:-<版本>}"
         exit 1
     fi
-    LLVM_FLAGS="LLVM=1"
-    log_info "内核由 clang 编译, 模块构建使用 LLVM=1"
+
+    LLVM_FLAGS="LLVM$use"
+    log_info "内核由 clang${want:+ $want} 编译, 模块构建使用 $LLVM_FLAGS"
 }
 
 install_dependencies() {
