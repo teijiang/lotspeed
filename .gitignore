@@ -73,6 +73,9 @@ Mkfile.old
 # Fortran module files
 *.mod
 *.smod
+# 例外: Go 的 go.mod 也以 .mod 结尾, 上面的 Fortran 规则会误伤它。
+# 没有 go.mod 时 `go build ./lotspeedctl` 会报 "go.mod file not found"。
+!go.mod
 
 # Compiled Static libraries
 *.lai

@@ -472,6 +472,11 @@ build_and_install_modules() {
 # 薄包装把绝大多数子命令转给它, 所以它是运行时依赖。仓库里没有提交预编译二进制,
 # 只能本机 go build, 或按 README 在本地交叉编译后 scp 过来。取不到不是致命错误:
 # 卸载序列 (lotspeed uninstall) 完全不依赖 lotspeedctl。
+#
+# 注意仓库里的 lotspeedctl/ 目录需要 go.mod: 代码用了 `any`(1.18+) 和 io/fs 等
+# 新 API, 无 go.mod 时 `go build .` 会报 "go.mod file not found", 而 GO111MODULE=off
+# 的 GOPATH 模式会把语言版本压到很老 从而报 `predeclared any requires go1.18`。
+# 所以正常走 module 模式; 仅当源码里真的没有 go.mod 时才回退 GOPATH 模式 + -gcflags。
 install_lotspeedctl() {
     local src=""
     if [[ -d "$SRC_DIR/lotspeedctl" ]]; then
@@ -482,14 +487,33 @@ install_lotspeedctl() {
         # 取整包而不是逐个 curl *.go: 文件清单随开发漂移, 硬编码的列表必然过期
         src="$INSTALL_DIR/lotspeed-${GITHUB_BRANCH}/lotspeedctl"
     fi
-    if [[ -n "$src" ]] && command -v go >/dev/null 2>&1 \
-       && (cd "$src" && CGO_ENABLED=0 go build -o /usr/local/bin/lotspeedctl .); then
-        log_success "lotspeedctl -> /usr/local/bin/lotspeedctl"; return 0
+
+    if [[ -n "$src" ]] && [[ ! -d "$src" && -d "$INSTALL_DIR/lotspeedctl" ]]; then
+        src="$INSTALL_DIR/lotspeedctl"
     fi
+
+    if [[ -n "$src" ]] && command -v go >/dev/null 2>&1; then
+        if ( cd "$src" && if [[ -f go.mod ]]; then
+                   CGO_ENABLED=0 go build -o /usr/local/bin/lotspeedctl .
+               else
+                   # 无 go.mod: 用 GOPATH 模式, 并强制语言版本足够新 (代码用 any)
+                   CGO_ENABLED=0 GO111MODULE=off go build -gcflags=-lang=go1.21 \
+                       -o /usr/local/bin/lotspeedctl .
+               fi ); then
+            log_success "lotspeedctl -> /usr/local/bin/lotspeedctl"; return 0
+        fi
+        log_warn "lotspeedctl 编译失败 (源码: $src)"
+    fi
+
     [[ -x /usr/local/bin/lotspeedctl ]] && { log_info "沿用已存在的 lotspeedctl"; return 0; }
-    log_warn "未安装 lotspeedctl (本机无 go, 仓库也没有预编译二进制)。请在开发机上:"
-    log_warn "  cd lotspeedctl && GOOS=linux GOARCH=amd64 CGO_ENABLED=0 go build -o lotspeedctl ."
-    log_warn "  scp lotspeedctl root@<host>:/usr/local/bin/"
+    if ! command -v go >/dev/null 2>&1; then
+        log_warn "未安装 lotspeedctl (本机无 go, 仓库也没有预编译二进制)。请在开发机上:"
+        log_warn "  cd lotspeedctl && GOOS=linux GOARCH=amd64 CGO_ENABLED=0 go build -o lotspeedctl ."
+        log_warn "  scp lotspeedctl root@<host>:/usr/local/bin/"
+    else
+        log_warn "未安装 lotspeedctl。可手动重试: cd <源码>/lotspeedctl && go build -o /usr/local/bin/lotspeedctl ."
+        log_warn "（不影响内核模块与加速本身; 仅 `lotspeed` 管理命令的部分子命令不可用）"
+    fi
 }
 
 # ================= sysctl 持久化 =================
