@@ -200,6 +200,40 @@ clang_major_of() {
         | sed -n 's/[^0-9]*clang version \([0-9][0-9]*\).*/\1/p' | head -n1
 }
 
+# 某个 clang 能不能编这个内核的模块。
+#
+# 不看版本号, 直接用它试内核实际会传的那组 clang 专有参数 —— 发行版的版本号
+# 与编译器能力并不严格对应, 而这里要回答的就是"这些参数它认不认"。
+# 三个参数对应三个 CONFIG, XanMod 内核三者都开:
+#   -mfunction-return=thunk-extern        CONFIG_RETHUNK
+#   -ftrivial-auto-var-init=zero          CONFIG_INIT_STACK_ALL_ZERO
+#   -mstack-protector-guard-symbol=...    CONFIG_STACKPROTECTOR_STRONG
+# 要求这三个参数可用只会把候选推向更新的 clang, 不会选错。
+LS_PROBE_FLAGS='-mfunction-return=thunk-extern -ftrivial-auto-var-init=zero -mstack-protector-guard=global -mstack-protector-guard-symbol=__cker_probe'
+
+clang_can_build() {
+    local b="$1"
+    command -v "$b" >/dev/null 2>&1 || return 1
+    # shellcheck disable=SC2086
+    "$b" -c -o /dev/null -x c /dev/null $LS_PROBE_FLAGS >/dev/null 2>&1
+}
+
+# 取某个 clang 主版本号对应的 LLVM= 参数; 不可用则输出空。
+# 要求 clang-N 与 ld.lld-N 同时存在: 只装上 clang 时 kbuild 会在链接阶段才
+# 报 "ld.lld-19: not found", 报错点离原因很远。所以先补齐 lld。
+llvm_flag_for() {
+    local n="$1"
+    [[ -n "$n" ]] || return 0
+    clang_can_build "clang-$n" || return 0
+    if ! command -v "ld.lld-$n" >/dev/null 2>&1; then
+        if command -v apt-get >/dev/null 2>&1; then
+            DEBIAN_FRONTEND=noninteractive apt-get install -y "lld-$n" >/dev/null 2>&1 || true
+        fi
+        command -v "ld.lld-$n" >/dev/null 2>&1 || return 0
+    fi
+    printf 'LLVM=-%s' "$n"
+}
+
 # 从 apt.llvm.org 装指定主版本的 LLVM 工具链。
 # Debian 12 官方仓库只有 clang 14/15/16, 而 XanMod 内核用 19 —— 这种代差只能走
 # 官方 LLVM 源。仍在官方 apt 基础设施上, 不是野包。
@@ -235,7 +269,7 @@ install_llvm_version() {
 }
 
 detect_kernel_cc_flags() {
-    local cfg="" c want have use=""
+    local cfg="" c want have n use=""
     for c in "/lib/modules/$(uname -r)/build/.config" "/boot/config-$(uname -r)"; do
         [[ -r "$c" ]] && { cfg="$c"; break; }
     done
@@ -245,36 +279,46 @@ detect_kernel_cc_flags() {
 
     want=$(kernel_clang_major)
 
+    # 1) 首选与内核同主版本的 clang-N。这是唯一能保证"参数集完全一致"的选择。
     if [[ -n "$want" ]]; then
-        # 1) 已经有匹配主版本的 clang-N
-        if command -v "clang-$want" >/dev/null 2>&1; then
-            use="-$want"
-        else
-            # 2) 无后缀的 clang 版本够新也能用 (kbuild 只要求选项被支持)
-            have=$(clang_major_of clang)
-            if [[ -n "$have" ]] && (( have >= want )); then
-                use="=1"
-            else
-                # 3) 装匹配版本。太旧的 clang 装不出正确的代码, 不能将就。
-                log_info "内核由 clang $want 编译, 当前 clang 版本 ${have:-缺失}"
-                if install_llvm_version "$want"; then
-                    use="-$want"
-                fi
-            fi
-        fi
-    else
-        # 拿不到内核记录的版本, 退化: 用现有 clang, 不行再报错
+        use=$(llvm_flag_for "$want")
+    fi
+
+    # 2) 退一步: 扫现有 clang-N, 用第一个能通过能力探测的。
+    #    从新到旧扫, 新版 clang 能编旧配置的模块。
+    if [[ -z "$use" ]]; then
+        for n in 22 21 20 19 18 17 16 15; do
+            [[ "$n" == "$want" ]] && continue
+            use=$(llvm_flag_for "$n")
+            [[ -n "$use" ]] && break
+        done
+    fi
+
+    # 3) 都不行就拿内核记录的版本去装; 装不上就明确报错。
+    #    这里关键: 绝不能静默用系统默认 clang —— Debian 12 的 clang 14 编不了
+    #    clang 19 的内核, 而且报错点在编译器上, 极难定位。
+    if [[ -z "$use" ]] && [[ -n "$want" ]]; then
         have=$(clang_major_of clang)
-        [[ -n "$have" ]] && use="=1"
+        log_info "内核由 clang $want 编译, 现有 clang${have:+ $have} 不满足编译需要, 尝试安装 clang-$want..."
+        if install_llvm_version "$want"; then
+            use=$(llvm_flag_for "$want")
+        fi
+    fi
+
+    # 4) 完全拿不到内核版本信息时的兵底: 无后缀 clang 只要能力够也能用。
+    #    注意必须同时具备 ld.lld, 否则会在链接阶段报 "ld.lld: not found"。
+    if [[ -z "$use" ]] && clang_can_build clang && command -v ld.lld >/dev/null 2>&1; then
+        use="LLVM=1"
     fi
 
     if [[ -z "$use" ]]; then
-        log_error "内核由 clang 编译, 但没有可用的 clang${want:+ $want}。" \
-                  "请手动安装: apt install clang-${want:-<版本>} lld-${want:-<版本>} llvm-${want:-<版本>}"
+        log_error "内核由 clang${want:+ $want} 编译, 但找不到能编这个内核的 clang。"
+        log_error "请手动安装后重试:  apt install clang-${want:-19} lld-${want:-19} llvm-${want:-19}"
+        log_error "(Debian 12 官方仓只有 clang 14/15/16, 需要 apt.llvm.org 才有 19)"
         exit 1
     fi
 
-    LLVM_FLAGS="LLVM$use"
+    LLVM_FLAGS="$use"
     log_info "内核由 clang${want:+ $want} 编译, 模块构建使用 $LLVM_FLAGS"
 }
 
